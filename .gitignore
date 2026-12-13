@@ -1,0 +1,6 @@
+dist/
+work/
+.deps/
+*.tar.xz
+*.tar.xz.sha256
+.DS_Store

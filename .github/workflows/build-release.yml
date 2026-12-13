@@ -1,0 +1,134 @@
+name: Build and Release PS5_Vulkan-dist
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if a release for the current PS5_Vulkan commit already exists'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ps5-vulkan-dist-build
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check latest upstream PS5_Vulkan commit
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          full_sha=$(git ls-remote https://github.com/mihawk-99/PS5_Vulkan.git refs/heads/main | awk '{print $1}')
+          short_sha=${full_sha:0:7}
+          tag="$(date -u +%Y%m%d)-${short_sha}"
+          echo "full_sha=$full_sha" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          should_build=true
+          if [[ "${{ inputs.force }}" != "true" ]]; then
+            existing=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -E -- "-${short_sha}$" || true)
+            if [[ -n "$existing" ]]; then
+              echo "Release already exists for ${short_sha}: $existing"
+              should_build=false
+            fi
+          fi
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+
+      - name: Install build toolchain
+        if: steps.upstream.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates clang-18 lld-18 llvm-18 llvm-18-dev \
+            libclang-18-dev libclang-rt-18-dev libclc-18-dev libllvmspirvlib-18-dev \
+            spirv-tools glslang-tools cmake ninja-build pkg-config \
+            python3 python3-mako python3-yaml python3-packaging python3-pip \
+            bison flex git curl wget unzip rsync xz-utils zlib1g-dev ccache
+          sudo pip3 install --break-system-packages meson==1.10.1
+          for tool in clang clang++ lld ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-strip; do
+            sudo ln -sf "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
+          done
+
+      - name: Resolve Mesa revision for cache key
+        if: steps.upstream.outputs.should_build == 'true'
+        id: mesa
+        run: |
+          set -euo pipefail
+          mesa_rev=$(curl -fsSL "https://raw.githubusercontent.com/mihawk-99/PS5_Vulkan/${{ steps.upstream.outputs.full_sha }}/tools/build-radv.sh" \
+            | grep -E '^mesa_revision=' | sed -E 's/.*:-([0-9a-f]+)\}.*/\1/')
+          sdk_rev=$(curl -fsSL "https://raw.githubusercontent.com/mihawk-99/PS5_Vulkan/${{ steps.upstream.outputs.full_sha }}/tools/setup-native-dependencies.sh" \
+            | grep -E '^sdk_revision=' | cut -d= -f2)
+          echo "mesa_rev=$mesa_rev" >> "$GITHUB_OUTPUT"
+          echo "sdk_rev=$sdk_rev" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ccache
+        if: steps.upstream.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-ps5-vulkan-${{ steps.mesa.outputs.mesa_rev }}
+          restore-keys: |
+            ccache-ps5-vulkan-
+
+      - name: Cache native SDK & zlib
+        if: steps.upstream.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: work/PS5_Vulkan/.deps/native
+          key: native-deps-${{ steps.mesa.outputs.sdk_rev }}
+          restore-keys: |
+            native-deps-
+
+      - name: Cache host mesa_clc & vtn_bindgen2
+        if: steps.upstream.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: work/PS5_Vulkan/.deps/work/radv-clc-build
+          key: radv-clc-${{ steps.mesa.outputs.mesa_rev }}
+
+      - name: Cache RADV cross-build objects
+        if: steps.upstream.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: work/PS5_Vulkan/.deps/work/radv-build-ps5-release
+          key: radv-build-${{ steps.mesa.outputs.mesa_rev }}-${{ steps.mesa.outputs.sdk_rev }}
+          restore-keys: |
+            radv-build-${{ steps.mesa.outputs.mesa_rev }}-
+            radv-build-
+
+      - name: Build PS5_Vulkan distribution
+        if: steps.upstream.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build_dist.sh
+          bash scripts/build_dist.sh "${{ steps.upstream.outputs.tag }}"
+
+      - name: Create GitHub Release
+        if: steps.upstream.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.upstream.outputs.tag }}"
+          gh release create "$TAG" \
+            "dist/ps5-vulkan-radv-${TAG}.tar.xz" \
+            "dist/ps5-vulkan-radv-${TAG}.tar.xz.sha256" \
+            "dist/PROVENANCE.txt" \
+            --title "$TAG" \
+            --notes-file "dist/RELEASE_NOTES.md"
